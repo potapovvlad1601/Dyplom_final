@@ -1,0 +1,27 @@
+tracker_type: botsort
+
+track_high_thresh: 0.5
+track_low_thresh: 0.1
+new_track_thresh: 0.6
+
+gmc_method: sparseOptFlow
+fuse_score: True
+# 🔥 держим ID дольше
+track_buffer: 60
+
+match_thresh: 0.8
+
+# =========================
+# ReID
+# =========================
+with_reid: True
+
+# 🔥 лучше, чем auto
+model: auto
+# =========================
+# Matching
+# =========================
+proximity_thresh: 0.5
+
+# 🔥 усиливаем влияние ReID
+appearance_thresh: 0.5
