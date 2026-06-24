@@ -51,11 +51,6 @@ Thumbs.db
 .ipynb_checkpoints/
 
 # ML artifacts (если генерируются локально)
-*.pt
-*.yaml
-*.pth
-*.onnx
-*.engine
 checkpoints/
 runs/
 wandb/
