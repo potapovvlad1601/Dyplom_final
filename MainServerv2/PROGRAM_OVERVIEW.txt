@@ -1,0 +1,509 @@
+MainServerv2: how the program works
+
+1. General purpose
+
+The project is a backend service for cattle video analysis.
+It accepts a video file, runs a computer vision pipeline over the video, estimates cow characteristics, generates an annotated output video, calculates weight predictions, and returns the results to the client.
+
+The system is asynchronous:
+- the HTTP server accepts the file and creates a task
+- Celery puts the task into a queue
+- a background worker processes the video
+- the client polls task status until processing is finished
+
+
+2. High-level architecture
+
+The system consists of these main parts:
+
+- Django backend
+  Handles HTTP API endpoints, stores uploaded videos, creates tasks, returns task status, and serves result files.
+
+- Celery worker
+  Executes long-running video processing in the background so that the HTTP request does not block.
+
+- Redis
+  Works as the Celery broker and result backend. Django sends tasks to Redis, and Celery worker reads them from Redis.
+
+- PostgreSQL
+  Stores business data: task records and structured analysis results.
+
+- Computer vision pipeline
+  Performs tracking, pose estimation, breed classification, feature extraction, and annotated video generation.
+
+- LLM-based weight estimation
+  Uses Anthropic API to estimate cow weight from image + extracted numerical features.
+
+- External client application
+  The desktop client uploads a video, polls task progress, and downloads final files.
+
+
+3. Request lifecycle from client to result
+
+Step 1. The client selects a video and uploads it.
+
+The client sends a POST request to:
+/CowApi/upload/
+
+The uploaded file is saved by Django into:
+media/results/<task_id>/<original_video_name>
+
+At the same moment Django generates a unique task id and creates a VideoTask record in the database.
+
+Step 2. Django enqueues the background task.
+
+The upload handler calls enqueue_video_task(...).
+That function:
+- creates or updates VideoTask in PostgreSQL
+- sets initial state:
+  status = processing
+  progress = 0
+  stage = queued
+- sends the Celery task process_video_task(...) to Redis
+
+Step 3. Celery worker receives the task.
+
+The worker reads the queued task from Redis and starts processing it in the background.
+This is where the long-running video analysis actually happens.
+
+Step 4. Models are loaded.
+
+The worker loads the vision models through CowApi/model_loader.py.
+
+Backend selection logic:
+- MODEL_BACKEND=auto means automatic selection
+- if CUDA is available and GPU models exist, GPU is used
+- otherwise the system falls back to CPU
+
+Available model groups:
+- GPU:
+  models/gpu/Yolo26l-seg.pt
+  models/gpu/Yolo26n-poseB.pt
+  models/gpu/Yolo11m-cls.pt
+
+- CPU:
+  models/cpu/Yolo26l-seg.onnx
+  models/cpu/Yolo26n-poseB.onnx
+  models/cpu/Yolo11m-cls.onnx
+
+Step 5. Video pipeline runs.
+
+The main processing entry point is process_video(...) in CowApi/pipeline/cow_pipeline.py.
+
+What happens there:
+- open the input video with OpenCV
+- create output directories
+- create annotated.mp4 writer
+- read frames one by one
+- detect and track cows
+- estimate pose keypoints
+- classify breed
+- compute distances and derived measurements
+- choose a good centered snapshot of each cow
+- save cropped cow image and feature text file
+- draw annotations on frames
+- write annotated frames into output video
+
+Step 6. LLM weight estimation runs.
+
+After frame processing is complete, the pipeline:
+- loads numerical features from saved .txt files
+- builds a prompt for Anthropic
+- sends image + feature prompt to the Anthropic API
+- parses JSON response
+- extracts:
+  weight
+  confidence
+
+Step 7. Results are saved.
+
+After the full pipeline finishes:
+- annotated video is saved into:
+  client/<task_id>/annotated.mp4
+- compact JSON with weights is saved into:
+  client/<task_id>/weights.json
+- structured records are saved into PostgreSQL:
+  VideoTask
+  CowResult
+
+Step 8. Client polls status and downloads files.
+
+The client repeatedly calls:
+/CowApi/result/<task_id>/
+
+Possible responses:
+- processing
+- done
+- error
+- not_found
+
+When status becomes done, the client downloads:
+- annotated.mp4
+- weights.json
+
+
+4. Main Django API endpoints
+
+POST /CowApi/upload/
+- accepts uploaded video
+- saves file to media
+- creates task id
+- enqueues Celery job
+- returns JSON with task_id
+
+GET /CowApi/result/<task_id>/
+- returns current task state
+- for running tasks returns progress and stage
+- for completed tasks returns file URLs
+
+GET /CowApi/result/<task_id>/files/<filename>
+- serves final result files
+- allowed filenames:
+  annotated.mp4
+  weights.json
+
+
+5. Main project modules
+
+CowApi/views.py
+- HTTP handlers
+- upload endpoint
+- status endpoint
+- result file endpoint
+
+CowApi/tasks.py
+- Celery task definition
+- queueing logic
+- task state updates
+- saving results to database
+
+CowApi/models.py
+- Django ORM models for VideoTask and CowResult
+
+CowApi/model_loader.py
+- model backend selection
+- lazy singleton-like model loading
+- automatic CPU/GPU fallback
+
+CowApi/pipeline/cow_pipeline.py
+- main frame-by-frame video processing
+- annotation generation
+- snapshot extraction
+- feature extraction
+- LLM integration call path
+
+CowApi/model_classes/
+- tracker.py: cow tracking with Ultralytics YOLO
+- pose.py: pose estimation with Ultralytics YOLO
+- classifier.py: breed classification with Ultralytics YOLO
+- llm_api.py: prompt building, Anthropic request, response parsing
+
+MainServerv2/settings.py
+- Django settings
+- PostgreSQL configuration
+- Redis/Celery configuration
+- environment variable loading
+
+MainServerv2/celery.py
+- Celery app initialization
+- autodiscovery of tasks
+- worker model preload hook
+
+docker-compose.yml
+- complete local development stack:
+  postgres
+  redis
+  web
+  worker
+
+
+6. How progress tracking works
+
+Task progress is stored in PostgreSQL, not only in memory.
+
+VideoTask fields used for progress:
+- task_id
+- status
+- progress
+- stage
+- error
+
+Progress examples:
+- queued
+- starting
+- tracking
+- pose
+- finalizing
+- claude_results
+- done
+- error
+
+This means:
+- the web server can restart and status still remains in the DB
+- multiple containers can read the same task state
+- the client can safely poll over HTTP
+
+
+7. Database structure
+
+7.1 VideoTask
+
+Represents one uploaded video processing job.
+
+Fields:
+- task_id: external task identifier used by API and client
+- videofile_name: original uploaded video name
+- received_at: upload time
+- status: processing, done, error
+- progress: 0..100
+- stage: human-readable current stage
+- error: last error message, if any
+
+7.2 CowResult
+
+Represents a structured result for one cow inside one processed task.
+
+Fields:
+- id
+- task: foreign key to VideoTask
+- cow_id: tracked cow id inside the video
+- measurements: JSON field with calculated metrics
+- breed
+- weight
+- weight_confidence
+
+Constraint:
+- unique_task_cow
+  One VideoTask cannot have duplicate rows for the same cow_id.
+
+
+8. Where data is stored
+
+The system stores data in three different forms.
+
+8.1 Structured business data
+
+Stored in PostgreSQL:
+- VideoTask rows
+- CowResult rows
+- Django migration metadata
+
+In Docker mode:
+- PostgreSQL server runs inside container
+- physical DB files are stored in Docker volume postgres_data
+- pgAdmin connects to the containerized DB through exposed host port
+
+8.2 Uploaded source videos and intermediate media
+
+Stored in:
+media/
+
+Examples:
+- uploaded input video
+- per-task result folders
+- snapshots
+- feature files
+- prompt files
+
+In the current Docker setup:
+- ./media from the project is mounted into /app/media
+- therefore files remain visible in the local project directory
+
+8.3 Final client-ready artifacts
+
+Stored in:
+client/
+
+Examples:
+- client/<task_id>/annotated.mp4
+- client/<task_id>/weights.json
+
+In the current Docker setup:
+- ./client from the project is mounted into /app/client
+- therefore final files are immediately visible locally
+
+
+9. Queue and background processing model
+
+The program does not process uploaded videos inside the web request thread.
+Instead:
+- Django sends a task to Celery
+- Redis temporarily stores the queued task
+- Celery worker reads the task and runs the full pipeline
+
+This is important because video analysis is heavy and may take tens of seconds or more.
+Without Celery:
+- the request would block
+- timeouts would become more likely
+- the API would be much harder to scale
+
+
+10. Docker setup
+
+The Docker stack includes:
+
+- postgres
+  PostgreSQL database server
+
+- redis
+  queue broker and backend for Celery
+
+- web
+  Django + Gunicorn HTTP server
+  applies migrations on startup
+
+- worker
+  Celery worker for background processing
+
+Startup scripts:
+- docker-web-entrypoint.sh
+  waits for PostgreSQL, runs migrations, starts Gunicorn
+
+- docker-worker-entrypoint.sh
+  waits for PostgreSQL, starts Celery worker
+
+
+11. Frameworks and libraries used
+
+11.1 Web/backend
+
+- Django 5.2.12
+  Main web framework and ORM
+
+- Gunicorn 23.0.0
+  Production-style WSGI server used in Docker for the web container
+
+11.2 Background jobs and queue
+
+- Celery 5.5.3
+  Background task queue system
+
+- Redis 6.4.0 client library
+  Python client used by Celery to communicate with Redis
+
+11.3 Database
+
+- PostgreSQL
+  Main relational database
+
+- psycopg[binary] 3.2.12
+  PostgreSQL driver for Django
+
+11.4 Computer vision and numerical processing
+
+- OpenCV (opencv-python 4.13.0.92)
+  Video reading, drawing, writing annotated output
+
+- NumPy 2.4.3
+  Numerical operations, feature handling, arrays
+
+- Ultralytics 8.4.30
+  YOLO-based tracking, pose estimation, classification
+
+- Torch 2.5.1
+  GPU/CPU model execution and CUDA detection
+
+- ONNX 1.21.0
+  ONNX model format support
+
+- ONNX Runtime 1.26.0
+  CPU inference backend for ONNX models
+
+11.5 Environment and configuration
+
+- python-dotenv 1.2.2
+  Loads configuration from .env
+
+- packaging 25.0
+  Dependency support
+
+11.6 LLM integration
+
+- anthropic 0.100.0
+  Sends image + feature prompts to Anthropic API
+
+
+12. External configuration through environment variables
+
+Important variables:
+- POSTGRES_DB
+- POSTGRES_USER
+- POSTGRES_PASSWORD
+- POSTGRES_HOST
+- POSTGRES_PORT
+- CELERY_BROKER_URL
+- CELERY_RESULT_BACKEND
+- ANTHROPIC_API_KEY
+- ANTHROPIC_MODEL
+- ANTHROPIC_MAX_TOKENS
+- MODEL_BACKEND
+- DEBUG
+- ALLOWED_HOSTS
+- TIME_ZONE
+
+MODEL_BACKEND options:
+- auto
+- cpu
+- gpu
+
+
+13. Runtime behavior in local vs Docker mode
+
+Local mode:
+- Django, Celery, Redis, PostgreSQL may be launched manually
+- results can still be written to local project folders
+
+Docker mode:
+- Django, Celery worker, Redis, and PostgreSQL run in containers
+- PostgreSQL data lives in Docker volume
+- media and client artifacts are mounted to local project folders
+- pgAdmin can connect to Docker PostgreSQL through the exposed port
+
+
+14. Why the current storage setup is practical
+
+Current development setup is a hybrid model:
+
+- PostgreSQL data:
+  stored in Docker volume
+  good for stable database isolation
+
+- media and client files:
+  stored in local project folders
+  good for fast inspection of generated videos and JSON files
+
+This is a practical development compromise:
+- database remains container-managed
+- result files remain easy to inspect from the host machine
+
+
+15. Final summary
+
+In short, the program works like this:
+
+- the client uploads a video
+- Django stores the file and creates a task
+- Celery sends the task to Redis
+- a worker processes the video in the background
+- YOLO-based models detect and analyze cows
+- features and snapshots are generated
+- Anthropic estimates weight from image + features
+- results are saved into PostgreSQL and local result folders
+- the client polls task status and downloads final files
+
+The main stack is:
+- Django
+- Celery
+- Redis
+- PostgreSQL
+- OpenCV
+- NumPy
+- Ultralytics YOLO
+- Torch
+- ONNX Runtime
+- Anthropic API
+
+The main persisted data is split into:
+- PostgreSQL for structured task/result records
+- media/ for uploaded and intermediate files
+- client/ for final downloadable artifacts

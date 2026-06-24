@@ -1,0 +1,337 @@
+PythonDesktopClient: how the client works
+
+1. General purpose
+
+This client is a desktop application for uploading cow videos to the backend server and downloading processed results.
+It does not perform heavy video analysis itself.
+Instead, it acts as a user interface and network client:
+- lets the user choose a video file
+- validates input
+- uploads the video to the server
+- polls task progress
+- downloads final artifacts when processing is complete
+
+The application is built as a small PyQt5 desktop app and communicates with the server through HTTP requests.
+
+
+2. High-level workflow
+
+The client workflow is:
+
+1. The user enters the server IP address.
+2. The user selects a video file from the local machine.
+3. The client validates the IP and checks that the file looks like a video.
+4. The client uploads the file to the server endpoint.
+5. The server returns a task_id.
+6. The client polls the server for task progress.
+7. When the task is done, the client downloads:
+   - annotated.mp4
+   - weights.json
+8. The downloaded files are saved locally inside a downloads/task_id folder.
+9. The UI shows links and local paths to the saved result files.
+
+
+3. Main application files
+
+main.py
+- application entry point
+- creates QApplication
+- creates and shows MainWindow
+
+ui/main_window.py
+- main PyQt5 window
+- contains the input controls
+- handles file selection
+- validates the server IP
+- starts the background worker thread
+- shows progress and final result paths
+
+ui/worker.py
+- background QThread for the upload/download process
+- avoids blocking the GUI thread
+- calls the network helper functions
+- emits progress, finished, and error signals
+
+network/api_client.py
+- HTTP client layer
+- uploads the video file
+- polls task status
+- builds absolute URLs for downloadable results
+- downloads annotated.mp4 and weights.json
+
+
+4. User interface behavior
+
+The main window shows:
+- a field for the server IP address
+- a button for selecting a video
+- a progress bar
+- a status label
+- a result information block
+
+The UI flow is intentionally simple:
+- the user enters the backend server IP
+- chooses a video
+- clicks the action button
+- the app handles the rest in the background
+
+Validation done in the UI:
+- IP address must be a valid IPv4 or IPv6 string
+- file selection dialog only shows supported video extensions
+
+
+5. Upload and task polling
+
+The client uses the server API exposed by the Django backend.
+
+5.1 Upload
+
+Function:
+- upload_video(file_path, server_ip)
+
+What it does:
+- checks that the file has a supported video extension
+- checks MIME type
+- sends POST request to:
+  http://<server_ip>:8000/CowApi/upload/
+- uploads the file as multipart form data
+- receives JSON response with task_id
+
+5.2 Polling
+
+Function:
+- wait_for_result(task_id, server_ip, progress_callback=None)
+
+What it does:
+- repeatedly sends GET requests to:
+  http://<server_ip>:8000/CowApi/result/<task_id>/
+- reads task status from the JSON response
+- if status is processing:
+  - emits progress updates
+- if status is done:
+  - converts result URLs to absolute URLs
+  - returns final JSON
+- if status is error:
+  - raises an exception
+- if status is not_found:
+  - raises an exception
+
+The polling loop sleeps for one second between requests.
+
+5.3 Downloading results
+
+Function:
+- download_result_files(result, server_ip, download_dir="downloads")
+
+What it does:
+- creates a local folder:
+  downloads/<task_id>
+- downloads:
+  - annotated.mp4
+  - weights.json
+- stores them locally
+- adds local paths to the result dictionary
+
+
+6. Background thread model
+
+The GUI must stay responsive while the server is working.
+For this reason the client uses QThread.
+
+Class:
+- UploadWorker in ui/worker.py
+
+Responsibilities:
+- upload the selected file
+- wait for task completion
+- download final files
+- emit progress updates to the UI
+- emit success or error signals
+
+Why QThread is used:
+- network polling can take a long time
+- video processing on the server may take tens of seconds or more
+- the UI thread must not freeze
+
+
+7. Client-side data storage
+
+The client does not use a database.
+It stores only local files and temporary UI state.
+
+Stored locally:
+- downloaded annotated videos
+- downloaded JSON result files
+
+Default local folder:
+- downloads/
+
+Per-task structure:
+- downloads/<task_id>/annotated.mp4
+- downloads/<task_id>/weights.json
+
+The client also keeps runtime state in memory:
+- selected file path
+- server IP
+- current worker thread
+- current progress value
+- current result dictionary
+
+
+8. File and path handling
+
+The client uses the server IP to build the base URL:
+- http://<server_ip>:8000/CowApi
+
+Supported video extensions:
+- .mp4
+- .avi
+- .mov
+- .mkv
+- .wmv
+- .flv
+- .webm
+
+The client also checks MIME type to make sure the selected file is really a video.
+
+
+9. Libraries and frameworks used
+
+9.1 PyQt5
+
+Used for:
+- desktop window creation
+- labels and text inputs
+- buttons
+- file dialogs
+- progress bar
+- background thread signals
+
+Main classes used:
+- QApplication
+- QWidget
+- QLabel
+- QLineEdit
+- QPushButton
+- QFileDialog
+- QProgressBar
+- QVBoxLayout
+- QMessageBox
+- QThread
+- pyqtSignal
+
+9.2 requests
+
+Used for HTTP communication with the backend server:
+- POST upload request
+- GET polling request
+- GET download requests
+
+9.3 Standard library
+
+Used modules:
+- os
+- time
+- mimetypes
+- ipaddress
+- urllib.parse.urljoin
+
+These modules handle:
+- file paths
+- timing between polling requests
+- MIME type detection
+- IP validation
+- absolute URL construction
+
+
+10. Network protocol with the backend
+
+The client talks to the server entirely over HTTP.
+
+Endpoints used:
+- POST /CowApi/upload/
+- GET /CowApi/result/<task_id>/
+- GET /CowApi/result/<task_id>/files/annotated.mp4
+- GET /CowApi/result/<task_id>/files/weights.json
+
+The client expects the backend to return these task states:
+- processing
+- done
+- error
+- not_found
+
+The client currently treats result files as:
+- annotated_video_url
+- weights_file_url
+
+And local saved file paths as:
+- local_annotated_video_path
+- local_weights_file_path
+
+
+11. Error handling
+
+The client handles errors in several places:
+
+- invalid IP address
+- invalid video file extension
+- non-video MIME type
+- HTTP errors from the server
+- task not found
+- task error returned by the backend
+- download failures
+
+When an error occurs:
+- the GUI shows the error text
+- the button is re-enabled
+- the worker thread stops gracefully
+
+
+12. Result presentation in the UI
+
+When the task is complete, the main window shows:
+- Task ID
+- annotated video URL
+- local annotated video path
+- weights JSON URL
+- local weights JSON path
+
+This is useful because the user can:
+- open the server-hosted file
+- use the downloaded local file directly
+
+
+13. How the client stores data compared to the server
+
+Client:
+- no database
+- only temporary runtime state in memory
+- result files saved into downloads/
+
+Server:
+- PostgreSQL stores task metadata and structured cow results
+- media/ stores uploaded and intermediate files
+- client/ stores final artifacts for download
+
+This means the client is intentionally lightweight.
+It is only responsible for interaction and local file downloads, not for long-term persistence.
+
+
+14. Summary
+
+In short, the client is a PyQt5 desktop front end that:
+- validates user input
+- uploads a video to the backend
+- waits asynchronously for completion
+- downloads final files
+- shows the result paths to the user
+
+It uses:
+- PyQt5 for the interface
+- requests for HTTP
+- standard Python utilities for validation and path handling
+
+It stores:
+- no database
+- downloaded outputs in downloads/<task_id>
+- temporary UI state in memory only

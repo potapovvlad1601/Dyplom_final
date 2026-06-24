@@ -1,0 +1,15 @@
+anthropic==0.100.0
+celery==5.5.3
+Django==5.2.12
+gunicorn==23.0.0
+lap==0.5.13
+numpy==2.4.3
+onnx==1.21.0
+onnxruntime==1.26.0
+opencv-python==4.13.0.92
+packaging==25.0
+psycopg[binary]==3.2.12
+python-dotenv==1.2.2
+redis==6.4.0
+torch==2.5.1
+ultralytics==8.4.30
