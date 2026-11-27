@@ -38,7 +38,7 @@ class ProgressWindow(QWidget):
         self.status_label.setText(f"{stage_titles.get(stage, stage)} ({value}%)")
 
     def show_result(self, result):
-        self.status_label.setText("Done")
+        self.status_label.setText("Готово")
         self.progress_bar.setValue(100)
 
         info_lines = [
